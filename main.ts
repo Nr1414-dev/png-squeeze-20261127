@@ -1,5 +1,11 @@
-// png-squeeze V1 — own implementation (written this session, from understanding
-// of the PNG format and the kit's screen design; no kit file copied in).
+// png-squeeze V4 — same as V3 (optimal-parsing DEFLATE + Viterbi-style
+// filter refinement + exact-Kraft Huffman repair) but tuned for WALL TIME:
+// V3 timed out on the server's dev grading (local ~47-48 s/run vs the 60 s
+// limit on a slower CPU). V4 cuts the wall to ~26 s/run at a measured cost
+// of ~9 k practice points (727.088 -> 718.124): MAX_CHAIN 384 -> 128,
+// GOOD_LEN 128 -> 64, DP trial lengths 3..48 -> 3..32 + boundaries, zlib
+// sweep 9 -> 3 settings, screen without the 'brute' filter choice.
+// The exact-Kraft Huffman repair from V3 is UNCHANGED (see huffmanLengths).
 //
 // Strategy: reimplement the screen — colour-type / palette reduction +
 // per-row filter choice (fixed, minsum, pairs, brute) — then re-compress the
@@ -542,17 +548,13 @@ function refineFilters(samples, width, height, bpp, data) {
 
 // Re-compress the winning filtered data under a few zlib settings; keep the
 // smallest stream. Level 9 wins almost always on this data; the sweep is
-// small and bounded by work, never by the clock.
+// small and bounded by work, never by the clock. V4: trimmed to the 3
+// settings that ever win (measured: identical practice score vs the 9-way
+// sweep, ~5 s faster per run).
 const SWEEP = [
   { level: 6, memLevel: 8, strategy: 0 },
   { level: 9, memLevel: 8, strategy: 0 },
   { level: 9, memLevel: 9, strategy: 0 },
-  { level: 9, memLevel: 8, strategy: 1 },
-  { level: 9, memLevel: 9, strategy: 1 },
-  { level: 9, memLevel: 8, strategy: 2 },
-  { level: 9, memLevel: 8, strategy: 3 },
-  { level: 9, memLevel: 8, strategy: 4 },
-  { level: 9, memLevel: 9, strategy: 4 },
 ];
 
 function bestStream(data) {
@@ -583,15 +585,16 @@ function pngOfForm(width, height, form, idat) {
 // Work is bounded by construction (constants below), never by the clock.
 
 const V2_SEG_LEN = 200000; // input bytes per deflate block
-const V2_MAX_CHAIN = 384; // hash-chain candidates examined per position
-const V2_GOOD_LEN = 128; // stop the chain walk once a match this long is found
+const V2_MAX_CHAIN = 128; // hash-chain candidates examined per position (V4: 384 -> 128, ~-8 s/run, ~-6 k points)
+const V2_GOOD_LEN = 64; // stop the chain walk once a match this long is found (V4: 128 -> 64, ~-2 s/run, ~-1.6 k points)
 const V2_DP_PASSES = 2; // DP passes per segment (1st: fixed costs, then refined)
 // Lengths the DP tries at each position: every length 3..32 (short matches
 // are frequent and cut points dense there) plus the length-symbol boundaries
 // above 32 plus the longest match itself. lenCost is constant between two
 // consecutive boundaries, so the boundary set keeps the parse near-optimal
-// while cutting the inner loop ~6x.
-const V2_TRIAL = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+// while cutting the inner loop ~6x. V4: dropped the individual lengths
+// 33..48 (measured: ~-1 s/run, ~-1 k points vs the 3..48 list).
+const V2_TRIAL = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const V2_IS_TRIAL = new Uint8Array(259);
 for (const t of V2_TRIAL) V2_IS_TRIAL[t] = 1;
 
@@ -1208,7 +1211,10 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   if (!image.ok) throw new Error(`${id}/image.png: ${image.why}`);
-  const win = screen(image.rgba, image.width, image.height, { brute: true });
+  // V4: screen without the per-row 'brute' filter choice (measured: ~-4 s/run,
+  // ~-0.8 k points — the V3 filter refinement re-picks each row's filter
+  // afterwards, so the screen's brute choice is largely redundant).
+  const win = screen(image.rgba, image.width, image.height, { brute: false });
   const refined = refineFilters(win.form.samples, image.width, image.height, win.form.bpp, win.data);
   const zlibBest = bestStream(refined);
   const custom = compressDeflate(refined);
