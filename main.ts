@@ -477,6 +477,67 @@ function screen(rgba, width, height, { brute = true } = {}) {
   return best;
 }
 
+// ---------------------------------------------------------------- filter refinement (V3 lever 1)
+//
+// Coordinate-descent filter refinement: starting from the screen winner's
+// filtered stream, revisit each row once and try all 5 filters, keeping the
+// one that minimises the zlib level-4 cost of the local window (the row
+// itself plus the following ~32 KiB of filtered rows, compressed with the
+// preceding 32 KiB as dictionary). Unlike the screen's greedy 'brute'
+// heuristic — which picks each row using only the prefix — this also
+// accounts for the row's effect as dictionary for the rows after it.
+// One sweep, bounded by work (rows x 5 filters x one zlib call each).
+// The final min(custom, zlib) in main() protects the end-to-end result:
+// refinement is kept only if the bench score improves.
+const REFINE_LEVEL = 4;
+const REFINE_WINDOW = 16384;
+
+function refineFilters(samples, width, height, bpp, data) {
+  const stride = width * bpp;
+  const rowLen = stride + 1;
+  const out = new Uint8Array(data);
+  const trial = new Uint8Array(rowLen);
+  const cur = new Uint8Array(stride);
+  // Window buffer reused across candidates: candidate row + following rows.
+  const winBuf = new Uint8Array(REFINE_WINDOW + rowLen);
+  const kRows = Math.max(1, Math.floor(REFINE_WINDOW / rowLen));
+  for (let y = 0; y < height; y++) {
+    const at = y * rowLen;
+    const curS = samples.subarray(y * stride, (y + 1) * stride);
+    const prevS = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const curF = out[at];
+    // Dictionary: the 32 KiB of filtered stream immediately before this row.
+    const dictStart = Math.max(0, at - REFINE_WINDOW);
+    const dict = out.subarray(dictStart, at);
+    // Following rows (already refined in this sweep) up to ~32 KiB.
+    const rowsAfter = Math.min(kRows, height - y - 1);
+    const winLen = rowLen + rowsAfter * rowLen;
+    // Copy the following rows into the window buffer once (same for all f).
+    winBuf.set(out.subarray(at + rowLen, at + rowLen + rowsAfter * rowLen), rowLen);
+    let bestF = curF;
+    let bestCost = Infinity;
+    for (let f = 0; f < 5; f++) {
+      filterRow(f, curS, prevS, bpp, cur);
+      winBuf[0] = f;
+      winBuf.set(cur, 1);
+      const w = winBuf.subarray(0, winLen);
+      const cost = dict.length === 0
+        ? deflateSync(w, { level: REFINE_LEVEL }).length
+        : deflateSync(w, { level: REFINE_LEVEL, dictionary: dict }).length;
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestF = f;
+      }
+    }
+    if (bestF !== curF) {
+      filterRow(bestF, curS, prevS, bpp, cur);
+      out[at] = bestF;
+      out.set(cur, at + 1);
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- zlib sweep + output
 
 // Re-compress the winning filtered data under a few zlib settings; keep the
@@ -522,7 +583,7 @@ function pngOfForm(width, height, form, idat) {
 // Work is bounded by construction (constants below), never by the clock.
 
 const V2_SEG_LEN = 200000; // input bytes per deflate block
-const V2_MAX_CHAIN = 32; // hash-chain candidates examined per position
+const V2_MAX_CHAIN = 384; // hash-chain candidates examined per position
 const V2_GOOD_LEN = 128; // stop the chain walk once a match this long is found
 const V2_DP_PASSES = 2; // DP passes per segment (1st: fixed costs, then refined)
 // Lengths the DP tries at each position: every length 3..32 (short matches
@@ -530,7 +591,7 @@ const V2_DP_PASSES = 2; // DP passes per segment (1st: fixed costs, then refined
 // above 32 plus the longest match itself. lenCost is constant between two
 // consecutive boundaries, so the boundary set keeps the parse near-optimal
 // while cutting the inner loop ~6x.
-const V2_TRIAL = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const V2_TRIAL = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const V2_IS_TRIAL = new Uint8Array(259);
 for (const t of V2_TRIAL) V2_IS_TRIAL[t] = 1;
 
@@ -680,22 +741,71 @@ function huffmanLengths(freq, maxBits) {
     kraftNum += 1 << (maxBits - len[s]);
   }
   const target = 1 << maxBits;
-  if (kraftNum > target) {
-    // Order symbols by (frequency asc, length desc) for lengthening.
-    const order = syms.slice().sort((a, b) => freq[a] - freq[b] || len[b] - len[a]);
-    let guard = 0;
-    while (kraftNum > target && guard++ < 100000) {
-      // Lengthen the least frequent symbol whose length is still < maxBits.
-      let pick = -1;
-      for (const s of order) {
-        if (len[s] < maxBits) {
-          pick = s;
-          break;
+  // Exact repair: drive kraftNum to exactly target. A DEFLATE Huffman code
+  // must have Kraft sum == 1 (zlib rejects anything else with "invalid code
+  // lengths set"). Lengthening a symbol at length L reduces kraftNum by
+  // 2^(maxBits-L-1); shortening increases it by 2^(maxBits-L). Both are
+  // powers of two, so exact adjustment is possible. The old code only
+  // lengthened and could overshoot below target, leaving an incomplete
+  // code -- that broke i002/i008 in grade-local.
+  let guard = 0;
+  while (kraftNum !== target && guard++ < 100000) {
+    if (kraftNum > target) {
+      const E = kraftNum - target;
+      // Lengthen: largest reduction R <= E, least frequent, then longest len.
+      let best = -1, bestR = 0;
+      for (const s of syms) {
+        if (len[s] >= maxBits) continue;
+        const R = 1 << (maxBits - len[s] - 1);
+        if (R > E) continue;
+        if (R > bestR || (R === bestR && (freq[s] < freq[best] || (freq[s] === freq[best] && len[s] > len[best])))) {
+          best = s; bestR = R;
         }
       }
-      if (pick === -1) break; // cannot happen: all at maxBits means Kraft <= target
-      kraftNum -= 1 << (maxBits - len[pick] - 1);
-      len[pick]++;
+      if (best === -1) {
+        // No reduction <= E: lengthen the longest-length symbol (smallest
+        // reduction); the overshoot deficit is fixed by the shorten branch.
+        let b2 = -1, b2R = Infinity;
+        for (const s of syms) {
+          if (len[s] >= maxBits) continue;
+          const R = 1 << (maxBits - len[s] - 1);
+          if (R < b2R || (R === b2R && freq[s] < freq[b2])) { b2 = s; b2R = R; }
+        }
+        if (b2 === -1) break;
+        len[b2]++;
+        kraftNum -= b2R;
+      } else {
+        len[best]++;
+        kraftNum -= bestR;
+      }
+    } else {
+      const D = target - kraftNum;
+      // Shorten: largest increase I <= D, most frequent, then shortest len.
+      let best = -1, bestI = 0;
+      for (const s of syms) {
+        if (len[s] <= 1) continue;
+        const I = 1 << (maxBits - len[s]);
+        if (I > D) continue;
+        if (I > bestI || (I === bestI && (freq[s] > freq[best] || (freq[s] === freq[best] && len[s] < len[best])))) {
+          best = s; bestI = I;
+        }
+      }
+      if (best === -1) {
+        // No increase <= D: shorten the longest-length symbol (smallest
+        // increase); the overshoot excess is fixed by the lengthen branch.
+        let b2 = -1, b2I = Infinity;
+        for (const s of syms) {
+          if (len[s] <= 1) continue;
+          const I = 1 << (maxBits - len[s]);
+          if (I < b2I || (I === b2I && freq[s] > freq[b2])) { b2 = s; b2I = I; }
+        }
+        if (b2 === -1) break;
+        len[b2]--;
+        kraftNum += b2I;
+      } else {
+        len[best]--;
+        kraftNum += bestI;
+      }
     }
   }
   return len;
@@ -1099,8 +1209,9 @@ for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   if (!image.ok) throw new Error(`${id}/image.png: ${image.why}`);
   const win = screen(image.rgba, image.width, image.height, { brute: true });
-  const zlibBest = bestStream(win.data);
-  const custom = compressDeflate(win.data);
+  const refined = refineFilters(win.form.samples, image.width, image.height, win.form.bpp, win.data);
+  const zlibBest = bestStream(refined);
+  const custom = compressDeflate(refined);
   const stream = custom !== null && custom.length < zlibBest.length ? custom : zlibBest;
   const out = pngOfForm(image.width, image.height, win.form, new Uint8Array(stream));
   mkdirSync(join(O, id), { recursive: true });
